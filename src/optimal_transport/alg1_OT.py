@@ -63,7 +63,6 @@ class PolicyGradient:
             optax.adam(learning_rate=self.lrate_schedule),
         )
         self.opt_state = self.optimizer.init(self.normalizing_flow_model.params_trees)
-        self.d_phi = 2 * self.d_prime + 1
 
         start_ramp_step = int(self.run_sett["num_iterations"] * 0.2)
         end_ramp_step = int(self.run_sett["num_iterations"] * 0.8)
@@ -100,8 +99,8 @@ class PolicyGradient:
             prev_yp: Array with shape (d_prime, 1) or (d_prime,), previous y'.
 
         Returns:
-            Array with shape (2 * d_prime + 1,), the feature vector
-            [1, prev_y, prev_yp].
+            Array with shape (1 + 5 * d_prime,), the feature vector
+            concat([1, prev_y, prev_yp, prev_y**2, prev_yp**2, prev_y * prev_yp]).
         """
 
         prev_y = jnp.squeeze(prev_y)
@@ -129,7 +128,7 @@ class PolicyGradient:
                 the score (gradient of log-prob) at time n.
             phi_features: Sequence of length N. Each entry is an array with shape
                 (B, d_phi) containing features for n = 1..N, where
-                d_phi = 2 * d_prime + 1.
+                d_phi = 1 + 5 * d_prime.
 
         Returns:
             Dict with:
@@ -475,7 +474,7 @@ class NormalizingFlowModel:
     Distrax-based RealNVP flows (unconditional for q0, conditional for qn).
     """
 
-    def __init__(self, run_sett: dict):
+    def __init__(self, run_sett: dict, true_data_model):
         """
         Construct a family of RealNVP flows for joint state-action vectors.
 
@@ -502,22 +501,40 @@ class NormalizingFlowModel:
         self.num_layers = self.run_sett["num_layers"]
         self.hidden_size = self.run_sett["hidden_size"]
 
-        self.unc_log_prob = hk.transform(lambda x: self._build_unc_dist().log_prob(x))
+        self.unc_log_prob = hk.transform(
+            lambda x: self._build_unc_dist(n=0).log_prob(x)
+        )
         self.unc_sample = hk.transform(
-            lambda: self._build_unc_dist().sample(seed=hk.next_rng_key())
+            lambda: self._build_unc_dist(n=0).sample(seed=hk.next_rng_key())
         )
 
         self.cond_log_prob = hk.transform(
-            lambda x, s: self._build_cond_dist(s).log_prob(x)
+            lambda x, s, n: self._build_cond_dist(s, n).log_prob(x)
         )
         self.cond_sample = hk.transform(
-            lambda s: self._build_cond_dist(s).sample(seed=hk.next_rng_key())
+            lambda s, n: self._build_cond_dist(s, n).sample(seed=hk.next_rng_key())
         )
 
         self.params_trees = []
+        self.mu, self.sig = self._calibrate(
+            true_data_model
+        )  # mu and sig of shape N+1 x state_dim -- mu[n] gives mean of y and y' at time n etc.
         self.init_all_models(jax.random.PRNGKey(self.run_sett["seed"]))
 
-    def _build_unc_dist(self):
+    def _calibrate(self, true_data_model):
+        """Generates a batch of data to compute mean and std to normalize data before training."""
+        key = jax.random.PRNGKey(self.run_sett["seed"])
+        keys = jax.random.split(key, 2000)
+        z_trajs, z_trajs_prime = jax.vmap(true_data_model.sample_true_trajectory)(keys)
+        joint_data = jnp.concatenate([z_trajs, z_trajs_prime], axis=2)
+        # Compute per-time (n) and per-dimension statistics; keep axes 1 (n) and 2 (state_dim)
+        mu = jnp.mean(joint_data, axis=(0, 3))
+        sig = jnp.std(joint_data, axis=(0, 3))
+        sig = sig + 1e-6
+
+        return mu, sig
+
+    def _build_unc_dist(self, n: int):
         """
         Build the unconditional flow distribution q0 over R^{state_dim}.
 
@@ -527,6 +544,9 @@ class NormalizingFlowModel:
           - Conditioner MLP produces per-dimension (shift, scale) parameters
             with elementwise scale = exp(tanh(s_pre)) for stability
           - Base distribution is standard multivariate normal (diag covariance)
+
+        Args:
+          - n: int, the time step.
 
         Returns:
             A `distrax.Transformed` distribution with methods `.log_prob(x)`
@@ -580,12 +600,21 @@ class NormalizingFlowModel:
                     conditioner=conditioner,
                 )
             )
+
+        mu_n = self.mu[n]
+        sig_n = self.sig[n]
+        layers.append(
+            distrax.Block(
+                distrax.ScalarAffine(shift=mu_n, scale=sig_n),
+                ndims=1,
+            )
+        )
         base = distrax.MultivariateNormalDiag(
             jnp.zeros(self.state_dim), jnp.ones(self.state_dim)
         )
         return distrax.Transformed(base, distrax.Chain(layers))
 
-    def _build_cond_dist(self, prev_state):
+    def _build_cond_dist(self, prev_state, n: int):
         """
         Build the conditional flow distribution qn(· | prev_state).
 
@@ -596,6 +625,7 @@ class NormalizingFlowModel:
         Args:
             prev_state: Array with shape (..., state_dim). Acts as context and
                 is concatenated with the masked input inside the conditioner.
+            n: int, the time step.
 
         Returns:
             A `distrax.Transformed` conditional distribution whose `.log_prob(x)`
@@ -603,6 +633,11 @@ class NormalizingFlowModel:
             and outputs use vectors of shape (..., state_dim).
         """
         layers = []
+        mu_prev = self.mu[n - 1]
+        sig_prev = self.sig[n - 1]
+        prev_state_norm = (
+            prev_state - mu_prev
+        ) / sig_prev  # as these are additional inputs to the conditioner, we need to normalize them explicitly
         for i in range(self.num_layers):
             mask = jnp.arange(0, self.state_dim) % 2 == (i % 2)
             num_bins = self.num_bins
@@ -611,7 +646,7 @@ class NormalizingFlowModel:
                 init = hk.initializers.VarianceScaling(
                     scale=1.0, mode="fan_avg", distribution="uniform"
                 )
-                model_input = jnp.concatenate([x, prev_state], axis=-1)
+                model_input = jnp.concatenate([x, prev_state_norm], axis=-1)
                 mlp = hk.Sequential(
                     [
                         hk.Linear(self.hidden_size, w_init=init),
@@ -649,6 +684,15 @@ class NormalizingFlowModel:
                     conditioner=conditioner,
                 )
             )
+
+        mu_n = self.mu[n]
+        sig_n = self.sig[n]
+        layers.append(
+            distrax.Block(
+                distrax.ScalarAffine(shift=mu_n, scale=sig_n),
+                ndims=1,
+            )
+        )
         base = distrax.MultivariateNormalDiag(
             jnp.zeros(self.state_dim), jnp.ones(self.state_dim)
         )
@@ -678,7 +722,7 @@ class NormalizingFlowModel:
             if n == 0:
                 params = self.unc_log_prob.init(init_key, dummy_action)
             else:
-                params = self.cond_log_prob.init(init_key, dummy_action, dummy_state)
+                params = self.cond_log_prob.init(init_key, dummy_action, dummy_state, n)
             self.params_trees.append(params)
 
     def log_prob_0(self, params, action):
@@ -694,7 +738,7 @@ class NormalizingFlowModel:
         """
         return self.unc_log_prob.apply(params, None, action)
 
-    def log_prob_cond(self, params, action, state):
+    def log_prob_cond(self, params, action, state, n):
         """
         Compute log qn(action | state) for the conditional model.
 
@@ -703,11 +747,12 @@ class NormalizingFlowModel:
             action: Array with shape (..., state_dim), the input vector.
             state: Array with shape (..., state_dim), the conditioning vector
                 (typically concatenation of previous y and y').
+            n: int, the time step.
 
         Returns:
             Array of log-probabilities with shape matching any leading batch dims.
         """
-        return self.cond_log_prob.apply(params, None, action, state)
+        return self.cond_log_prob.apply(params, None, action, state, n)
 
     def _sample_0(self, params, key):
         """
@@ -722,7 +767,7 @@ class NormalizingFlowModel:
         """
         return self.unc_sample.apply(params, key)
 
-    def _sample_cond(self, params, key, state):
+    def _sample_cond(self, params, key, state, n):
         """
         Sample a vector from the conditional model qn(· | state).
 
@@ -730,11 +775,12 @@ class NormalizingFlowModel:
             params: Haiku parameter pytree for qn at some step n >= 1.
             key: JAX PRNGKey used by the transformed sampler.
             state: Array with shape (..., state_dim), conditioning vector.
+            n: int, the time step.
 
         Returns:
             Array with shape (state_dim,) or with leading batch dims if batched apply.
         """
-        return self.cond_sample.apply(params, key, state)
+        return self.cond_sample.apply(params, key, state, n)
 
     def get_log_prob_grad(self, params, n, action, state=None):
         """
@@ -757,7 +803,7 @@ class NormalizingFlowModel:
             if n == 0:
                 log_prob = self.log_prob_0(p, action)
             else:
-                log_prob = self.log_prob_cond(p, action, state)
+                log_prob = self.log_prob_cond(p, action, state, n)
 
             return log_prob
 
@@ -792,18 +838,20 @@ class NormalizingFlowModel:
         y0p = joint0[d:].reshape((d, 1))
 
         params_stack = tree_map(lambda *args: jnp.stack(args), *params_trees[1:])
+        n_indices = jnp.arange(1, self.N + 1)
 
-        def step(carry, param_t):
+        def step(carry, xs):
+            param_t, n_idx = xs
             prev_y, prev_yp, key_in = carry
             key_in, ks = jax.random.split(key_in)
             ctx = jnp.concatenate([prev_y.reshape(-1), prev_yp.reshape(-1)], axis=0)
-            joint_k = self._sample_cond(param_t, ks, ctx)
+            joint_k = self._sample_cond(param_t, ks, ctx, n_idx)
             yk = joint_k[:d].reshape((d, 1))
             ypk = joint_k[d:].reshape((d, 1))
             return (yk, ypk, key_in), (yk, ypk)
 
         init_carry = (y0, y0p, key)
-        (_, _, _), (ys, yps) = lax.scan(step, init_carry, xs=params_stack)
+        (_, _, _), (ys, yps) = lax.scan(step, init_carry, xs=(params_stack, n_indices))
         y_traj = jnp.concatenate([y0[None, ...], ys], axis=0)
         y_traj_prime = jnp.concatenate([y0p[None, ...], yps], axis=0)
         return y_traj, y_traj_prime
